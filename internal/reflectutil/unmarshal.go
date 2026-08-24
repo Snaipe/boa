@@ -66,14 +66,23 @@ func resolveAlias(v syntax.Value) syntax.Value {
 }
 
 func Unmarshal(val reflect.Value, node syntax.Value, convention encoding.NamingConvention, merge bool, unmarshaler Unmarshaler) error {
-	_, err := unmarshal(val, node, convention, nil, merge, unmarshaler)
+	ctx := unmarshalContext{
+		merge:        merge,
+		sliceOffsets: make(map[string]int),
+	}
+	_, err := unmarshal(val, node, convention, nil, merge, &ctx, unmarshaler)
 	return err
 }
 
-func unmarshal(val reflect.Value, node syntax.Value, convention encoding.NamingConvention, path []string, merge bool, unmarshaler Unmarshaler) (reflect.Value, error) {
+type unmarshalContext struct {
+	merge        bool
+	sliceOffsets map[string]int
+}
+
+func unmarshal(val reflect.Value, node syntax.Value, convention encoding.NamingConvention, path []string, merge bool, ctx *unmarshalContext, unmarshaler Unmarshaler) (reflect.Value, error) {
 	// Transparently resolve YAML aliases to their target values.
 	if alias, ok := node.(*syntax.Alias); ok {
-		return unmarshal(val, alias.Target, convention, path, merge, unmarshaler)
+		return unmarshal(val, alias.Target, convention, path, merge, ctx, unmarshaler)
 	}
 
 	typ := val.Type()
@@ -148,7 +157,7 @@ func unmarshal(val reflect.Value, node syntax.Value, convention encoding.NamingC
 		}
 
 		if recurse {
-			_, err := unmarshal(rval, node, convention, path, merge, unmarshaler)
+			_, err := unmarshal(rval, node, convention, path, merge, ctx, unmarshaler)
 			if err != nil {
 				return rval, err
 			}
@@ -176,7 +185,7 @@ func unmarshal(val reflect.Value, node syntax.Value, convention encoding.NamingC
 			if val.IsNil() {
 				val.Set(reflect.New(typ.Elem()))
 			}
-			if _, err := unmarshal(val.Elem(), node, convention, path, merge, unmarshaler); err != nil {
+			if _, err := unmarshal(val.Elem(), node, convention, path, merge, ctx, unmarshaler); err != nil {
 				return val, err
 			}
 		}
@@ -200,7 +209,7 @@ func unmarshal(val reflect.Value, node syntax.Value, convention encoding.NamingC
 			if idx >= val.Len() && kind == reflect.Array {
 				return val, newErr(fmt.Errorf("cannot assign value to index %d: index out of bounds", idx))
 			}
-			if _, err := unmarshal(val.Index(idx), item, convention, append(path, fmt.Sprintf("[%d]", idx)), merge, unmarshaler); err != nil {
+			if _, err := unmarshal(val.Index(idx), item, convention, append(path, fmt.Sprintf("[%d]", idx)), merge, ctx, unmarshaler); err != nil {
 				return val, err
 			}
 		}
@@ -225,11 +234,11 @@ func unmarshal(val reflect.Value, node syntax.Value, convention encoding.NamingC
 				for _, e := range at {
 					p = append(p, fmt.Sprintf("[%v]", e))
 				}
-				if err := Set(val, entry.Value, convention, unmarshaler, at...); err != nil {
+				if err := set(val, entry.Value, convention, ctx, nil, unmarshaler, at...); err != nil {
 					return val, err
 				}
 			default:
-				rkey, err := unmarshal(reflect.New(typ.Key()).Elem(), entry.Key, convention, path, merge, unmarshaler)
+				rkey, err := unmarshal(reflect.New(typ.Key()).Elem(), entry.Key, convention, path, merge, ctx, unmarshaler)
 				if err != nil {
 					return val, err
 				}
@@ -246,7 +255,7 @@ func unmarshal(val reflect.Value, node syntax.Value, convention encoding.NamingC
 				}
 				set := !mval.IsValid()
 
-				rval, err = unmarshal(rval, entry.Value, convention, append(path, fmt.Sprintf("[%v]", rkey.Interface())), merge, unmarshaler)
+				rval, err = unmarshal(rval, entry.Value, convention, append(path, fmt.Sprintf("[%v]", rkey.Interface())), merge, ctx, unmarshaler)
 				if err != nil {
 					return val, err
 				}
@@ -274,7 +283,7 @@ func unmarshal(val reflect.Value, node syntax.Value, convention encoding.NamingC
 				for _, e := range at {
 					path = append(path, fmt.Sprintf("[%v]", e))
 				}
-				if err := Set(val, entry.Value, convention, unmarshaler, at...); err != nil {
+				if err := set(val, entry.Value, convention, ctx, nil, unmarshaler, at...); err != nil {
 					return val, err
 				}
 			case *syntax.String:
@@ -282,7 +291,7 @@ func unmarshal(val reflect.Value, node syntax.Value, convention encoding.NamingC
 				if !ok {
 					continue
 				}
-				_, err := unmarshal(field.Value, entry.Value, field.Options.Naming, append(path, fmt.Sprintf(".%v", field.Name)), merge, unmarshaler)
+				_, err := unmarshal(field.Value, entry.Value, field.Options.Naming, append(path, fmt.Sprintf(".%v", field.Name)), merge, ctx, unmarshaler)
 				if err != nil {
 					return val, err
 				}
@@ -297,7 +306,7 @@ func unmarshal(val reflect.Value, node syntax.Value, convention encoding.NamingC
 				if !ok {
 					continue
 				}
-				_, err := unmarshal(field.Value, entry.Value, field.Options.Naming, append(path, fmt.Sprintf(".%v", field.Name)), merge, unmarshaler)
+				_, err := unmarshal(field.Value, entry.Value, field.Options.Naming, append(path, fmt.Sprintf(".%v", field.Name)), merge, ctx, unmarshaler)
 				if err != nil {
 					return val, err
 				}
@@ -306,7 +315,7 @@ func unmarshal(val reflect.Value, node syntax.Value, convention encoding.NamingC
 				if !ok {
 					continue
 				}
-				_, err := unmarshal(field.Value, entry.Value, field.Options.Naming, append(path, fmt.Sprintf(".%v", field.Name)), merge, unmarshaler)
+				_, err := unmarshal(field.Value, entry.Value, field.Options.Naming, append(path, fmt.Sprintf(".%v", field.Name)), merge, ctx, unmarshaler)
 				if err != nil {
 					return val, err
 				}
@@ -317,7 +326,7 @@ func unmarshal(val reflect.Value, node syntax.Value, convention encoding.NamingC
 
 	case reflect.Interface:
 		if merge && !val.IsNil() {
-			if _, err := unmarshal(val.Elem(), node, convention, path, merge, unmarshaler); err != nil {
+			if _, err := unmarshal(val.Elem(), node, convention, path, merge, ctx, unmarshaler); err != nil {
 				return val, err
 			}
 		} else {
@@ -361,6 +370,11 @@ func (e *pathError) Unwrap() error {
 }
 
 func Set(val reflect.Value, node syntax.Value, convention encoding.NamingConvention, unmarshaler Unmarshaler, at ...interface{}) (outerr error) {
+	ctx := unmarshalContext{sliceOffsets: make(map[string]int)}
+	return set(val, node, convention, &ctx, nil, unmarshaler, at...)
+}
+
+func set(val reflect.Value, node syntax.Value, convention encoding.NamingConvention, ctx *unmarshalContext, path []interface{}, unmarshaler Unmarshaler, at ...interface{}) (outerr error) {
 	if !val.IsValid() {
 		panic("cannot call Set with invalid value")
 	}
@@ -383,11 +397,11 @@ func Set(val reflect.Value, node syntax.Value, convention encoding.NamingConvent
 		if val.IsNil() {
 			val.Set(reflect.New(val.Type().Elem()))
 		}
-		return Set(val.Elem(), node, convention, unmarshaler, at...)
+		return set(val.Elem(), node, convention, ctx, path, unmarshaler, at...)
 	}
 
 	if len(at) == 0 {
-		newval, err := unmarshal(val, node, convention, nil, true, unmarshaler)
+		newval, err := unmarshal(val, node, convention, nil, true, ctx, unmarshaler)
 		if err == nil {
 			val.Set(newval)
 		}
@@ -417,7 +431,7 @@ func Set(val reflect.Value, node syntax.Value, convention encoding.NamingConvent
 			rval.Set(reflect.New(typ.Elem()))
 			val.Set(rval)
 		}
-		return Set(rval.Elem(), node, convention, unmarshaler, at...)
+		return set(rval.Elem(), node, convention, ctx, path, unmarshaler, at...)
 	case reflect.Map:
 		if !velem.Type().AssignableTo(typ.Key()) {
 			return wrapErr(fmt.Errorf("cannot index %v with %T %q", typ, elem, elem))
@@ -431,7 +445,7 @@ func Set(val reflect.Value, node syntax.Value, convention encoding.NamingConvent
 		if vval.IsValid() {
 			newvval.Set(vval)
 		}
-		err := Set(newvval, node, convention, unmarshaler, at[1:]...)
+		err := set(newvval, node, convention, ctx, append(path, elem), unmarshaler, at[1:]...)
 		if err != nil {
 			return wrapErr(err)
 		}
@@ -441,6 +455,19 @@ func Set(val reflect.Value, node syntax.Value, convention encoding.NamingConvent
 		idx, ok := elem.(int)
 		if !ok {
 			return wrapErr(fmt.Errorf("cannot index slice or array with %T %q", elem, elem))
+		}
+		if kind == reflect.Slice && ctx.merge {
+			var key strings.Builder
+			for _, component := range path {
+				value := fmt.Sprint(component)
+				fmt.Fprintf(&key, "%T:%d:%s;", component, len(value), value)
+			}
+			base, ok := ctx.sliceOffsets[key.String()]
+			if !ok {
+				base = rval.Len()
+				ctx.sliceOffsets[key.String()] = base
+			}
+			idx += base
 		}
 		if rval.Len() <= idx {
 			if kind == reflect.Array {
@@ -454,13 +481,13 @@ func Set(val reflect.Value, node syntax.Value, convention encoding.NamingConvent
 			for i := 0; i < rval.Len(); i++ {
 				nval.Index(i).Set(rval.Index(i))
 			}
-			if err := Set(nval.Index(idx), node, convention, unmarshaler, at[1:]...); err != nil {
+			if err := set(nval.Index(idx), node, convention, ctx, append(path, idx), unmarshaler, at[1:]...); err != nil {
 				return wrapErr(err)
 			}
 			val.Set(nval)
 			return nil
 		}
-		if err := Set(rval.Index(idx), node, convention, unmarshaler, at[1:]...); err != nil {
+		if err := set(rval.Index(idx), node, convention, ctx, append(path, idx), unmarshaler, at[1:]...); err != nil {
 			return wrapErr(err)
 		}
 		return nil
@@ -471,7 +498,7 @@ func Set(val reflect.Value, node syntax.Value, convention encoding.NamingConvent
 		}
 
 		if field, ok := LookupField(rval, convention, unmarshaler, fname); ok {
-			return wrapErr(Set(field.Value, node, field.Options.Naming, unmarshaler, at[1:]...))
+			return wrapErr(set(field.Value, node, field.Options.Naming, ctx, append(path, elem), unmarshaler, at[1:]...))
 		}
 		return nil
 	default:
